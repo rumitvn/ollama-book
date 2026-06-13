@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 6 — KV Cache &amp;amp; Memory Management · Ollama Internals Handbook · RumitX</title>
+<meta name="description" content="A from-the-source handbook on Ollama internals — the model scheduler and runner lifecycle, Modelfiles and GGUF, the two inference backends (llama.cpp and the native Go engine), the KV cache, and GPU/accelerator offload.">
+<link rel="icon" type="image/svg+xml" href="assets/brand/logo_x.svg">
+<meta name="author" content="RumitX">
+<meta name="theme-color" content="#0B1E2D">
+<link rel="stylesheet" href="assets/styles.css">
+<link rel="stylesheet" href="assets/code.css">
+</head>
+<body>
+<div class="progress" id="progress"></div>
+<header class="header">
+  <button class="icon-btn" id="menu-btn" aria-label="Open navigation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
+  <a class="brand" href="index.html"><span class="mark"><span>X</span></span> Ollama Internals Handbook</a>
+  <span class="spacer"></span>
+  <span class="meta-pill">pinned&nbsp;v0.30.8</span>
+  <button class="icon-btn" id="theme-btn" aria-label="Toggle theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button>
+</header>
+<div class="backdrop"></div>
+<div class="shell">
+  <aside class="rail"><nav>
+<a class="brand-mini" href="index.html"><img src="assets/brand/logo_x.svg" alt="" width="22" height="22"><span class="bm-name">RumitX</span><span class="bm-pub">Ollama Internals Handbook</span></a>
+<h4>Chapters</h4>
+<a class="" href="00-environment-and-go-refresher.html"><span class="num">00</span><span>Environment &amp; a Go Refresher</span></a>
+<a class="" href="01-mental-model-and-repo-map.html"><span class="num">01</span><span>Mental Model &amp; Repo Map</span></a>
+<a class="" href="02-models-modelfiles-and-gguf.html"><span class="num">02</span><span>Models: Modelfiles, Manifests, Blobs &amp; GGUF</span></a>
+<a class="" href="03-the-scheduler-and-runner-lifecycle.html"><span class="num">03</span><span>The Scheduler &amp; the Runner Lifecycle</span><span class="flag">★</span></a>
+<a class="" href="04-the-runner-and-completion-loop.html"><span class="num">04</span><span>The Runner &amp; the Streaming Completion Loop</span></a>
+<a class="" href="05-two-backends-llamacpp-and-the-go-engine.html"><span class="num">05</span><span>Two Backends: llama.cpp cgo &amp; the Native Go Engine</span></a>
+<a class="active" href="06-kv-cache-and-memory.html"><span class="num">06</span><span>KV Cache &amp; Memory Management</span></a>
+<a class="" href="07-hardware-discovery-and-gpu-offload.html"><span class="num">07</span><span>Hardware Discovery &amp; GPU/Accelerator Offload</span></a>
+<a class="" href="08-capstone-api-and-staying-current.html"><span class="num">08</span><span>Capstone: The API Surface &amp; Staying Current</span></a>
+<h4>Reference</h4>
+<a class="" href="glossary.html"><span class="num">§</span><span>Glossary &amp; Index</span></a>
+<a href="https://github.com/rumitvn/ollama-book" target="_blank" rel="noopener"><span class="num">↗</span><span>GitHub repo</span></a>
+</nav></aside>
+  <main class="content"><article class="article">
+    <div class="crumbs"><a href="index.html">Handbook</a> / Chapter 06</div>
+    <h1 id="chapter-6-kv-cache-memory-management">Chapter 6 — KV Cache &amp; Memory Management</h1>
+<div class="callout goal">
+<p><strong>Goal:</strong> Understand the data structure that makes the <em>second</em> token cheap — the <strong>KV cache</strong> — and watch
+its size fall out of <code>ctx × layers × kv-heads × head-dim</code> (the exact formula the scheduler used in Chapter
+3). We read the <code>Cache</code> interface, the <code>Causal</code> cache lifecycle (Init → StartForward → Get/Put per layer),
+and the variants that special-case sliding-window, chunked, encoder, and recurrent attention. Grounded in
+<code>ollama/ollama</code> at <strong><code>v0.30.8</code></strong> (<code>12e0437</code>).</p>
+</div>
+<hr />
+<h2 id="61-why-it-matters">6.1 Why it matters</h2>
+<p>A transformer generating token N attends to all N−1 tokens before it. Done naively, generating a
+1000-token reply would recompute the keys and values for the entire prefix at <em>every</em> step — quadratic work,
+unusable. The <strong>KV cache</strong> is the fix: compute each token's K and V once, store them, and at the next step
+only compute K/V for the <em>one</em> new token and attend against the stored history. That turns generation from
+quadratic to linear, and it's the single reason streaming feels steady instead of grinding to a halt.</p>
+<p>But the cache isn't free — it's the <em>other</em> thing eating your VRAM, alongside the weights. And its size is
+exactly what the scheduler had to predict in Chapter 3 to decide if a model fit. So this chapter closes the
+loop: the <code>ctx × layers × kv-heads</code> number that <code>PredictServerVRAM</code> multiplied is the size of the buffers we
+allocate here.</p>
+<div class="callout note"><span class="ic">🧠</span>
+<p> <strong>Mental model:</strong> the KV cache trades <strong>memory for time</strong> — store every token's keys and values so you
+never recompute them. It's a per-layer scratchpad whose size is fixed at load time by the context length
+you chose. Bigger context = linearly bigger cache = the reason <code>num_ctx</code> shows up in every VRAM estimate.</p>
+</div>
+<hr />
+<h2 id="62-the-size-formula-the-chapter-3-callback">6.2 The size formula (the Chapter 3 callback)</h2>
+<p>The scheduler's VRAM prediction spelled out the cache cost exactly — <code>llm/llama_server.go:2480</code>:</p>
+<figure class="codeblock"><div class="cb-bar"><span class="dot"></span><span class="cb-lang">Go</span><button class="cb-copy" type="button">copy</button></div><div class="codehilite"><pre><span></span><code><span class="c1">// KV cache: 2 (K+V) * layers * kv_heads * head_dim * context * 2 bytes (f16)</span>
+<span class="nx">layers</span><span class="w">  </span><span class="o">:=</span><span class="w"> </span><span class="nx">f</span><span class="p">.</span><span class="nx">KV</span><span class="p">().</span><span class="nx">BlockCount</span><span class="p">()</span>
+<span class="nx">kvHeads</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">f</span><span class="p">.</span><span class="nx">KV</span><span class="p">().</span><span class="nx">HeadCountKVMin</span><span class="p">()</span>
+<span class="nx">headDim</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nx">f</span><span class="p">.</span><span class="nx">KV</span><span class="p">().</span><span class="nx">EmbeddingLength</span><span class="p">()</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="nx">f</span><span class="p">.</span><span class="nx">KV</span><span class="p">().</span><span class="nx">HeadCountMax</span><span class="p">()</span>
+<span class="nx">kvCache</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="mi">2</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">layers</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">kvHeads</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nx">headDim</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="nb">uint64</span><span class="p">(</span><span class="nx">numCtx</span><span class="p">)</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">2</span>
+</code></pre></div></figure>
+
+<p>Read the factors: <strong>2</strong> for K <em>and</em> V; <strong>layers</strong> because every transformer block has its own cache;
+<strong>kv_heads × head_dim</strong> for the size of one token's key (and value) vector; <strong>context</strong> for how many tokens
+you keep; <strong>2 bytes</strong> for f16. Those are exactly the GGUF accessors from Chapter 2 — <code>BlockCount</code>,
+<code>HeadCountKV</code>, <code>EmbeddingLength</code> — which is why the scheduler can size the cache without loading a thing.</p>
+<div class="callout tip"><span class="ic">💡</span>
+<p> <strong>Tip:</strong> this formula is your back-of-envelope for "will a longer context fit?" Double <code>num_ctx</code> and the
+KV cache doubles — <em>linearly</em>, not the quadratic compute it saves. On a memory-tight device, context length
+is the most direct VRAM knob you have, and now you can compute its cost in your head.</p>
+</div>
+<hr />
+<h2 id="63-the-cache-interface">6.3 The <code>Cache</code> interface</h2>
+<p>Every model talks to its cache through one interface, <code>Cache</code> (<code>kvcache/cache.go:15</code>). The methods that
+matter, by line:</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Method</th>
+<th>Line</th>
+<th>Role</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Init(backend, dtype, maxSequences, capacity, maxBatch)</code></td>
+<td><code>:52</code></td>
+<td>allocate the cells; <code>capacity</code> = entries <strong>per sequence</strong></td>
+</tr>
+<tr>
+<td><code>StartForward(ctx, batch, reserve)</code></td>
+<td><code>:61</code></td>
+<td>assign this batch's tokens to cells, build the mask</td>
+</tr>
+<tr>
+<td><code>SetLayer(layer)</code></td>
+<td><code>:19</code></td>
+<td>select which layer's buffers <code>Get</code>/<code>Put</code> touch</td>
+</tr>
+<tr>
+<td><code>Get(ctx) (K, V, mask)</code></td>
+<td><code>:25</code></td>
+<td>the stored K/V history + the attention mask</td>
+</tr>
+<tr>
+<td><code>Put(ctx, key, value)</code></td>
+<td><code>:31</code></td>
+<td>write this batch's new K/V into the cache</td>
+</tr>
+<tr>
+<td><code>CopyPrefix(src, dst, len)</code></td>
+<td><code>:64</code></td>
+<td>fork a shared prompt prefix to another sequence</td>
+</tr>
+<tr>
+<td><code>Remove(seq, begin, end)</code></td>
+<td><code>:76</code></td>
+<td>drop a range (and re-base positions via RoPE shift)</td>
+</tr>
+</tbody>
+</table></div>
+<p>The interface is deliberately small. Whatever attention variant a model uses, the model code just calls
+<code>SetLayer</code> → <code>Get</code> → (compute attention) → <code>Put</code>, and the cache implementation handles the rest.</p>
+<hr />
+<h2 id="64-the-causal-cache-lifecycle">6.4 The causal cache lifecycle</h2>
+<p>The default implementation is <code>Causal</code> (<code>kvcache/causal.go:20</code>), the position-indexed cache for ordinary
+left-to-right attention. Its lifecycle:</p>
+<p><strong>Init</strong> (<code>kvcache/causal.go:130</code>) computes the total cell count — <code>cacheSize = maxSequences × capacity</code>
+(<code>:171</code>) for plain causal — and allocates the cell array. A "cell" is one slot holding <code>{ position,
+which-sequences }</code>.</p>
+<p><strong>StartForward</strong> (<code>kvcache/causal.go:198</code>) runs once per decode step: it finds free cells for the batch's
+tokens (<code>findLocs</code>), updates the per-sequence cell ranges, and builds the attention <strong>mask</strong>.</p>
+<p><strong>buildMask</strong> (<code>kvcache/causal.go:362</code>) is where the attention <em>rules</em> live. It produces a <code>history × batch</code>
+mask and sets <code>-∞</code> (i.e. "can't attend") for any cell that is: a different sequence, a <em>future</em> position
+(<code>pos &gt; curPos</code> — that's the causal rule), outside a sliding window, or before a chunk boundary. One function,
+all four attention shapes.</p>
+<p><strong>Get / Put</strong> (<code>kvcache/causal.go:411</code> / <code>:449</code>) read and write per layer. The buffers are <strong>lazily allocated
+on first <code>Put</code> per layer</strong> (<code>kvcache/causal.go:464</code>):</p>
+<figure class="codeblock"><div class="cb-bar"><span class="dot"></span><span class="cb-lang">Go</span><button class="cb-copy" type="button">copy</button></div><div class="codehilite"><pre><span></span><code><span class="nx">c</span><span class="p">.</span><span class="nx">keys</span><span class="p">[</span><span class="nx">c</span><span class="p">.</span><span class="nx">curLayer</span><span class="p">]</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="nx">c</span><span class="p">.</span><span class="nx">ctxs</span><span class="p">[</span><span class="nx">c</span><span class="p">.</span><span class="nx">curLayer</span><span class="p">].</span><span class="nx">Zeros</span><span class="p">(</span><span class="nx">c</span><span class="p">.</span><span class="nx">DType</span><span class="p">,</span><span class="w"> </span><span class="nx">kHeadDim</span><span class="p">,</span><span class="w"> </span><span class="nx">numKVHeads</span><span class="p">,</span><span class="w"> </span><span class="nb">len</span><span class="p">(</span><span class="nx">c</span><span class="p">.</span><span class="nx">cells</span><span class="p">))</span>
+</code></pre></div></figure>
+
+<p>There it is in code: each layer's key buffer is <code>kHeadDim × numKVHeads × cacheSize</code> — the per-layer term of
+the §6.2 formula. Multiply by <code>2</code> (a matching value buffer) and by the layer count and you've reconstructed
+the whole KV-cache size.</p>
+<figure class="codeblock"><div class="cb-bar"><span class="dot"></span><span class="cb-lang">text</span><button class="cb-copy" type="button">copy</button></div><div class="codehilite"><pre><span></span><code> cells[]:  [pos=5,seq{0}][pos=6,seq{0}] … [empty]      ← cacheSize = maxSequences × capacity
+                 ▲ curLoc selects this batch&#39;s slots
+ per layer L (lazy on first Put):
+   keys[L]   = Zeros(DType, headDim, kvHeads, cacheSize)   ← SetRows(key,   curLoc)
+   values[L] = Zeros(DType, headDim, kvHeads, cacheSize)   ← SetRows(value, curLoc)
+ Get(L): view keys[L]/values[L] over the active range  +  mask (history × batch)
+   mask = -∞ for: other seq | future(pos&gt;cur) | &lt; chunk start | &lt; cur − window
+ total ≈ 2(K+V) × layers × cacheSize × kvHeads × headDim × sizeof(DType)
+</code></pre></div></figure>
+
+<hr />
+<h2 id="65-the-variants-same-interface-different-memory-shapes">6.5 The variants — same interface, different memory shapes</h2>
+<p>Not every model wants a full causal cache, and each variant is a memory optimization with an edge flavor:</p>
+<ul>
+<li><strong>Sliding-window (SWA)</strong> — <code>NewSWACache(windowSize, …)</code> (<code>kvcache/causal.go:99</code>). The model only attends to
+  the last <code>windowSize</code> tokens, so the cache can be <em>much smaller</em> than the context: <code>Init</code> sizes it as
+  <code>maxSequences × swaMemorySize + maxBatch</code> (<code>kvcache/causal.go:173</code>) instead of the full context. Gemma and
+  friends use this to keep KV memory flat as context grows.</li>
+<li><strong>Chunked attention</strong> — <code>NewChunkedAttentionCache(chunkSize, …)</code> (<code>kvcache/causal.go:120</code>). Attention is
+  blocked into chunks; the mask zeroes everything before the current chunk's start.</li>
+<li><strong>Encoder cache</strong> — <code>EncoderCache</code> (<code>kvcache/encoder.go:16</code>). For cross-attention over an image's tokens:
+  position-<em>independent</em>, single-sequence, no causal mask — you attend to all of the encoded image, always.</li>
+<li><strong>Recurrent cache</strong> — <code>Recurrent</code> (<code>kvcache/recurrent.go:42</code>). For Mamba/RWKV-style models: instead of a
+  growing K/V history it holds a fixed-size <strong>conv state</strong> and <strong>recurrent state</strong> per sequence, with
+  checkpoints for prefix restore. Constant memory regardless of context — the structural opposite of the
+  causal cache.</li>
+<li><strong>Wrapper cache</strong> — <code>WrapperCache</code> (<code>kvcache/wrapper.go:12</code>). Multiplexes several sub-caches (e.g. an
+  encoder cache <em>and</em> a decoder cache) behind the one <code>Cache</code> interface, dispatching by layer type.</li>
+</ul>
+<div class="callout note"><span class="ic">🧠</span>
+<p> <strong>Mental model:</strong> the <code>Cache</code> interface is a <em>memory-shape strategy slot.</em> Full causal keeps everything
+(most memory, simplest). Sliding-window keeps a window (flat memory in long context). Recurrent keeps a
+fixed state (constant memory). Encoder keeps one image. Each is the same <code>Get</code>/<code>Put</code> contract over a
+different allocation policy — exactly the kind of per-workload memory tailoring you did by hand at the edge.</p>
+</div>
+<hr />
+<h2 id="66-lab-6-make-the-kv-cache-visible-in-your-vram-budget">6.6 Lab 6 — make the KV cache visible in your VRAM budget</h2>
+<p>Use context length to move the KV cache and watch the memory footprint change.</p>
+<figure class="codeblock"><div class="cb-bar"><span class="dot"></span><span class="cb-lang">bash</span><button class="cb-copy" type="button">copy</button></div><div class="codehilite"><pre><span></span><code><span class="c1"># 1. small context</span>
+curl<span class="w"> </span>-s<span class="w"> </span>http://localhost:11434/api/generate<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-d<span class="w"> </span><span class="s1">&#39;{&quot;model&quot;:&quot;llama3.2&quot;,&quot;prompt&quot;:&quot;hi&quot;,&quot;options&quot;:{&quot;num_ctx&quot;:512},&quot;keep_alive&quot;:&quot;2m&quot;}&#39;</span><span class="w"> </span>&gt;/dev/null
+ollama<span class="w"> </span>ps<span class="w">        </span><span class="c1"># note SIZE and the processor split (GPU%/CPU%)</span>
+
+<span class="c1"># 2. large context — same model, much bigger KV cache</span>
+curl<span class="w"> </span>-s<span class="w"> </span>http://localhost:11434/api/generate<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-d<span class="w"> </span><span class="s1">&#39;{&quot;model&quot;:&quot;llama3.2&quot;,&quot;prompt&quot;:&quot;hi&quot;,&quot;options&quot;:{&quot;num_ctx&quot;:8192},&quot;keep_alive&quot;:&quot;2m&quot;}&#39;</span><span class="w"> </span>&gt;/dev/null
+ollama<span class="w"> </span>ps<span class="w">        </span><span class="c1"># SIZE grew; the delta is (mostly) KV cache</span>
+
+<span class="c1"># 3. compute the expected delta yourself from /api/show metadata</span>
+curl<span class="w"> </span>-s<span class="w"> </span>http://localhost:11434/api/show<span class="w"> </span>-d<span class="w"> </span><span class="s1">&#39;{&quot;model&quot;:&quot;llama3.2&quot;}&#39;</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span><span class="p">|</span><span class="w"> </span>python3<span class="w"> </span>-c<span class="w"> </span><span class="s1">&#39;import sys,json;d=json.load(sys.stdin)[&quot;model_info&quot;];\</span>
+<span class="s1">L=[v for k,v in d.items() if k.endswith(&quot;block_count&quot;)][0];\</span>
+<span class="s1">H=[v for k,v in d.items() if k.endswith(&quot;head_count_kv&quot;)][0];\</span>
+<span class="s1">E=[v for k,v in d.items() if k.endswith(&quot;embedding_length&quot;)][0];\</span>
+<span class="s1">hc=[v for k,v in d.items() if k.endswith(&quot;head_count&quot;)][0];\</span>
+<span class="s1">print(&quot;KV bytes for ctx 8192 ≈&quot;, 2*L*H*(E//hc)*8192*2)&#39;</span>
+</code></pre></div></figure>
+
+<div class="callout lab"><span class="ic">🧪</span>
+<p> <strong>Record in <code>labs/lab6-kvcache.md</code>:</strong> the <code>ollama ps</code> SIZE at <code>num_ctx</code> 512 vs 8192, and your computed
+KV-cache bytes from the formula. <strong>Expected:</strong> the reported size grows when you raise <code>num_ctx</code>, and the
+growth tracks the <code>2 × layers × kv_heads × head_dim × ctx × 2</code> formula from §6.2 — the same arithmetic the
+scheduler ran in Chapter 3 to decide placement. You've now connected a user-facing knob (<code>num_ctx</code>) to a
+source-level buffer allocation (<code>causal.go:464</code>) through one formula.</p>
+</div>
+<hr />
+<h2 id="67-checkpoint">6.7 Checkpoint</h2>
+<ol>
+<li>What problem does the KV cache solve, and what's the complexity it turns quadratic generation into?</li>
+<li>Write the KV-cache size formula and explain each factor. Which Chapter 2 GGUF accessors supply the
+   numbers?</li>
+<li>Walk the <code>Causal</code> lifecycle: what does <code>Init</code> allocate, what does <code>StartForward</code> do each step, and when
+   are the per-layer buffers actually allocated?</li>
+<li>Where do the attention <em>rules</em> (causal, sliding-window, chunk) live, and how are they expressed?</li>
+<li>Contrast the sliding-window, encoder, and recurrent caches by their memory behavior as context grows.</li>
+<li>You raise <code>num_ctx</code> from 2k to 16k and the model no longer fits on the GPU. Using §6.2, explain why — and
+   say which chapter-3 function would have rejected the placement.</li>
+</ol>
+<div class="callout note">
+<p>If #2 is shaky, re-read §6.2 — that formula is the bridge between this chapter and the scheduler. If #5 is
+shaky, re-read §6.5; the variant memory shapes are why some models hold long context cheaply and others
+don't.</p>
+</div>
+<hr />
+<h2 class="connect" id="connect-to-your-past-qcs605-hexagon-dsp">🔌 Connect to your past (QCS605 / Hexagon DSP)</h2>
+<p>The KV cache is the working-set management you did constantly at the edge, given a name. On the QCS605, the
+whole game was: what do I keep resident in fast memory, what do I recompute, and how does my scratch budget
+scale with sequence length? The causal cache is the "keep everything resident" answer — fast but
+memory-hungry, the choice you made when DSP TCM was plentiful relative to the model. Sliding-window attention
+is the "keep a window, evict the rest" answer — exactly the ring-buffer discipline you'd reach for when
+memory was the binding constraint and recent context was all that mattered. And the recurrent cache —
+constant state regardless of sequence length — is the streaming-DSP ideal you always wanted from a
+transformer but rarely got. The §6.2 formula is the spreadsheet you kept in your head: layers × heads ×
+head-dim × context, times two for K and V, times the element size. Ollama just made that spreadsheet
+executable, and tied it straight to the scheduler's fit decision. Next we follow the memory budget all the
+way down to the metal — how Ollama finds your accelerator and decides what runs on it.</p>
+<p><strong>Next:</strong> <a href="07-hardware-discovery-and-gpu-offload.html">Chapter 7 — Hardware Discovery &amp; GPU/Accelerator Offload →</a></p>
+    <nav class="pager"><a class="prev" href="05-two-backends-llamacpp-and-the-go-engine.html"><span class="lbl">← Previous</span><span class="ttl">Two Backends: llama.cpp cgo &amp; the Native Go Engine</span></a><a class="next" href="07-hardware-discovery-and-gpu-offload.html"><span class="lbl">Next →</span><span class="ttl">Hardware Discovery &amp; GPU/Accelerator Offload</span></a></nav>
+  </article></main>
+  <aside class="toc"><nav><h4>On this page</h4>
+<a class="lvl-2" href="#61-why-it-matters">6.1 Why it matters</a>
+<a class="lvl-2" href="#62-the-size-formula-the-chapter-3-callback">6.2 The size formula (the Chapter 3 callback)</a>
+<a class="lvl-2" href="#63-the-cache-interface">6.3 The Cache interface</a>
+<a class="lvl-2" href="#64-the-causal-cache-lifecycle">6.4 The causal cache lifecycle</a>
+<a class="lvl-2" href="#65-the-variants-same-interface-different-memory-shapes">6.5 The variants — same interface, different memory shapes</a>
+<a class="lvl-2" href="#66-lab-6-make-the-kv-cache-visible-in-your-vram-budget">6.6 Lab 6 — make the KV cache visible in your VRAM budget</a>
+<a class="lvl-2" href="#67-checkpoint">6.7 Checkpoint</a>
+<a class="lvl-2" href="#connect-to-your-past-qcs605-hexagon-dsp">🔌 Connect to your past (QCS605 / Hexagon DSP)</a>
+</nav></aside>
+</div>
+<footer class="site-foot">
+  <a class="foot-brand" href="https://rumitx.com" target="_blank" rel="noopener"><span class="foot-x">X</span> RumitX</a>
+  Ollama Internals Handbook · grounded in <a href="https://github.com/ollama/ollama/tree/v0.30.8" target="_blank" rel="noopener">ollama/ollama</a>
+  @ <code>v0.30.8</code><br>
+  A <a href="https://rumitx.com" target="_blank" rel="noopener">RumitX</a> publication · Edge AI, human-centric design
+</footer>
+<script src="assets/app.js"></script>
+</body>
+</html>

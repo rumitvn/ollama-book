@@ -1,0 +1,11 @@
+.DS_Store
+# Build artifacts (the reader builds Ollama from ../ollama themselves)
+ollama
+*.exe
+# Lab scratch (reader-run; never committed)
+labs/lab*-*.md
+# Verification artifacts
+screenshots/
+# Local env / secrets / logs
+.env
+*.log

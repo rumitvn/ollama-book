@@ -1,0 +1,22 @@
+# ollama-hello — a minimal custom model for the labs.
+#
+# It does nothing exotic: it takes a base model you already have and bakes in a
+# system prompt and a couple of parameters. The point is to watch `ollama create`
+# turn this recipe into a manifest over content-addressed blobs (Chapter 2) —
+# without re-downloading the (already-present) weights.
+#
+# Build:   ollama create ollama-hello -f Modelfile
+# Inspect: ollama show ollama-hello --modelfile
+#          cat ~/.ollama/models/manifests/registry.ollama.ai/library/ollama-hello/latest
+
+FROM llama3.2
+
+# A load-time vs predict-time mix (Chapter 8, the Options/Runner split):
+PARAMETER temperature 0.6        # predict-time (Options) — no reload to change
+PARAMETER num_ctx 2048           # load-time (Runner)    — changing this reloads the runner
+PARAMETER stop "<<END>>"
+
+SYSTEM """
+You are ollama-hello, a terse assistant used in a from-the-source study of Ollama.
+Answer in one or two short sentences. When unsure, say so plainly.
+"""
