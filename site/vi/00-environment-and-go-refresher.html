@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 0 — Environment &amp; a Go Refresher · Ollama Internals Handbook · RumitX</title>
+<meta name="description" content="Cuốn sách đọc thẳng từ source về internals của Ollama — scheduler và vòng đời runner, Modelfile, manifest và GGUF, hai inference backend (llama.cpp qua cgo và native Go engine), KV cache, và offload GPU/accelerator.">
+<link rel="icon" type="image/svg+xml" href="../assets/brand/logo_x.svg">
+<meta name="author" content="RumitX">
+<meta name="theme-color" content="#0B1E2D">
+<link rel="alternate" hreflang="en" href="../00-environment-and-go-refresher.html">
+<link rel="alternate" hreflang="vi" href="00-environment-and-go-refresher.html">
+<link rel="alternate" hreflang="x-default" href="../00-environment-and-go-refresher.html">
+<link rel="stylesheet" href="../assets/styles.css">
+<link rel="stylesheet" href="../assets/code.css">
+<style>
+.lang-switch{display:inline-flex;align-items:center;gap:.1rem;padding:.15rem;
+  border:1px solid var(--border);border-radius:999px;background:var(--surface);
+  font-family:var(--font-mono);font-size:.7rem;line-height:1;letter-spacing:.04em}
+.lang-switch span,.lang-switch a{padding:.3rem .5rem;border-radius:999px;text-decoration:none}
+.lang-switch span{background:var(--rx-navy,#0B1E2D);color:#fff;font-weight:700}
+.lang-switch a{color:var(--text-faint)}
+.lang-switch a:hover{color:var(--accent);text-decoration:none}
+@media print{.lang-switch{display:none}}
+</style>
+</head>
+<body>
+<div class="progress" id="progress"></div>
+<header class="header">
+  <button class="icon-btn" id="menu-btn" aria-label="Open navigation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
+  <a class="brand" href="index.html"><span class="mark"><span>X</span></span> Ollama Internals Handbook</a>
+  <span class="spacer"></span>
+  <span class="meta-pill">pinned&nbsp;v0.30.8</span>
+  <div class="lang-switch"><a href="../00-environment-and-go-refresher.html" hreflang="en">EN</a><span aria-current="true">VI</span></div>
+  <button class="icon-btn" id="theme-btn" aria-label="Toggle theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button>
+</header>
+<div class="backdrop"></div>
+<div class="shell">
+  <aside class="rail"><nav>
+<a class="brand-mini" href="index.html"><img src="../assets/brand/logo_x.svg" alt="" width="22" height="22"><span class="bm-name">RumitX</span><span class="bm-pub">Ollama Internals Handbook</span></a>
+<h4>Chương</h4>
+<a class="active" href="00-environment-and-go-refresher.html"><span class="num">00</span><span>Environment &amp; a Go Refresher</span></a>
+<a class="" href="01-mental-model-and-repo-map.html"><span class="num">01</span><span>Mental Model &amp; Repo Map</span></a>
+<a class="" href="02-models-modelfiles-and-gguf.html"><span class="num">02</span><span>Models: Modelfiles, Manifests, Blobs &amp; GGUF</span></a>
+<a class="" href="03-the-scheduler-and-runner-lifecycle.html"><span class="num">03</span><span>The Scheduler &amp; the Runner Lifecycle</span><span class="flag">★</span></a>
+<a class="" href="04-the-runner-and-completion-loop.html"><span class="num">04</span><span>The Runner &amp; the Streaming Completion Loop</span></a>
+<a class="" href="05-two-backends-llamacpp-and-the-go-engine.html"><span class="num">05</span><span>Two Backends: llama.cpp cgo &amp; the Native Go Engine</span></a>
+<a class="" href="06-kv-cache-and-memory.html"><span class="num">06</span><span>KV Cache &amp; Memory Management</span></a>
+<a class="" href="07-hardware-discovery-and-gpu-offload.html"><span class="num">07</span><span>Hardware Discovery &amp; GPU/Accelerator Offload</span></a>
+<a class="" href="08-capstone-api-and-staying-current.html"><span class="num">08</span><span>Capstone: The API Surface &amp; Staying Current</span></a>
+<h4>Tham khảo</h4>
+<a class="" href="glossary.html"><span class="num">§</span><span>Glossary &amp; Index</span></a>
+<a href="https://github.com/rumitvn/ollama-book" target="_blank" rel="noopener"><span class="num">↗</span><span>GitHub repo</span></a>
+</nav></aside>
+  <main class="content"><article class="article">
+    <div class="crumbs"><a href="index.html">Handbook</a> / Chương 00</div>
+    <h1 id="chapter-0-environment-a-go-refresher">Chapter 0 — Environment &amp; a Go Refresher</h1>
+<div class="callout goal">
+<p><strong>Goal:</strong> Có được một green build của Ollama từ source bằng Go toolchain, hiểu đúng cái chỗ <em>duy nhất</em> nó
+thò tay sang C/C++ (cái <code>llama-server</code> được vendor kèm, build bằng CMake), và ôn lại bốn Go idiom mà
+codebase dựa vào nhiều nhất — <strong>goroutines, channels, interfaces, và <code>context.Context</code></strong> — vì cái scheduler
+ở Chapter 3 chẳng qua chỉ là bốn idiom đó áp vào đúng bài toán mà bạn từng phải giải bằng tay trên con
+Hexagon. Grounded in <code>ollama/ollama</code> at <strong><code>v0.30.8</code></strong> (<code>12e0437</code>).</p>
+</div>
+<hr />
+<h2 id="01-vi-sao-quan-trong">0.1 Vì sao quan trọng</h2>
+<p>Bạn có thể đọc Ollama mà không cần build nó — nhưng đừng làm vậy. Cái hay của một cuốn sách from-the-source là
+bản clone nằm cạnh bạn là <em>thật</em>: bạn <code>grep</code> được nó, <code>git log</code> được nó, build được nó và ngồi xem nó chạy.
+Riêng Ollama còn có một câu chuyện build đáng để nắm ngay từ đầu, vì nó giải thích cái sự thật kiến trúc quan
+trọng nhất trong cả cuốn sách: <strong>cái chương trình Go mà bạn build ra không phải là thứ chạy model của bạn.</strong>
+Phần Go là một daemon, một scheduler, và một registry client. Mấy phép nhân ma trận thật sự thì chạy trong một
+binary C/C++ tách rời — <code>llama-server</code> — mà phía Go compile ra, ship kèm, định vị, rồi khởi chạy như một
+subprocess. Biết điều đó từ phút đầu tiên sẽ giúp bạn đỡ bối rối rất nhiều ở Chapter 4 và 5.</p>
+<p>Chương này giúp bạn có được một bản clone chạy được và ôn vừa đủ Go để các chương sau đọc như văn xuôi chứ
+không phải như syntax. Nếu bạn đến từ C và DSP firmware, Go sẽ cho cảm giác như "C với một runtime cho bạn
+green threads và một garbage collector miễn phí" — mà đó chính xác là trực giác đúng.</p>
+<hr />
+<h2 id="02-module-va-toolchain">0.2 Module và toolchain</h2>
+<p>Ollama là một Go module duy nhất. File <code>go.mod</code> ở gốc nói cho bạn mọi thứ về toolchain (<code>go.mod:1</code>, <code>go.mod:3</code>):</p>
+<figure class="codeblock"><div class="cb-bar"><span class="dot"></span><span class="cb-lang">Go</span><button class="cb-copy" type="button">copy</button></div><div class="codehilite"><pre><span></span><code><span class="nx">module</span><span class="w"> </span><span class="nx">github</span><span class="p">.</span><span class="nx">com</span><span class="o">/</span><span class="nx">ollama</span><span class="o">/</span><span class="nx">ollama</span>
+
+<span class="k">go</span><span class="w"> </span><span class="mf">1.26.0</span>
+</code></pre></div></figure>
+
+<p>Entry point thì bé tí — <code>main.go:11</code>:</p>
+<figure class="codeblock"><div class="cb-bar"><span class="dot"></span><span class="cb-lang">Go</span><button class="cb-copy" type="button">copy</button></div><div class="codehilite"><pre><span></span><code><span class="kd">func</span><span class="w"> </span><span class="nx">main</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">cobra</span><span class="p">.</span><span class="nx">CheckErr</span><span class="p">(</span><span class="nx">cmd</span><span class="p">.</span><span class="nx">NewCLI</span><span class="p">().</span><span class="nx">ExecuteContext</span><span class="p">(</span><span class="nx">context</span><span class="p">.</span><span class="nx">Background</span><span class="p">()))</span>
+<span class="p">}</span>
+</code></pre></div></figure>
+
+<p>Đó là toàn bộ chương trình dưới góc nhìn của Go: dựng một cây command <a href="https://github.com/spf13/cobra">cobra</a>
+(<code>cmd.NewCLI()</code>) rồi chạy nó với một background <code>context.Context</code>. Mọi subcommand — <code>serve</code>, <code>run</code>,
+<code>pull</code>, <code>create</code>, <code>ps</code> — đều mọc ra từ cái cây đó. HTTP daemon, scheduler, model engine: tất cả đều được với
+tới bằng cách dispatch một cobra subcommand.</p>
+<p>Các external dependency chính, mỗi cái một dòng nhiệm vụ (đều lấy từ <code>go.mod</code>):</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Dependency</th>
+<th>Role</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>github.com/spf13/cobra</code></td>
+<td>the CLI command framework (<code>ollama run</code>, <code>serve</code>, …)</td>
+</tr>
+<tr>
+<td><code>github.com/gin-gonic/gin</code></td>
+<td>the HTTP router for the REST API (<code>server/routes.go</code>)</td>
+</tr>
+<tr>
+<td><code>golang.org/x/sync</code></td>
+<td>concurrency primitives — the scheduler uses <code>semaphore.Weighted</code></td>
+</tr>
+<tr>
+<td><code>github.com/charmbracelet/bubbletea</code> + <code>lipgloss</code></td>
+<td>the terminal UI (spinners, progress bars)</td>
+</tr>
+</tbody>
+</table></div>
+<div class="callout info"><span class="ic">📁</span>
+<p> Hai nửa của repo: cây <strong>Go</strong> (<code>server/</code>, <code>llm/</code>, <code>ml/</code>, <code>cmd/</code>, <code>api/</code>, <code>discover/</code>,
+<code>kvcache/</code>, …) là phần mà cuốn sách này đọc. Cây <strong>C/C++</strong> (<code>llama/</code>, <code>ml/backend/ggml/…</code>) là llama.cpp +
+ggml được vendor kèm, chính là thứ trở thành cái runner binary. File <code>LLAMA_CPP_VERSION</code> pin nó lại: ở tag
+này nó ghi <code>b9509</code>.</p>
+</div>
+<hr />
+<h2 id="03-build-no-go-binary-truoc-native-runner-e-sau">0.3 Build nó — Go binary trước, native runner để sau</h2>
+<p>Để đọc-và-trích-dẫn thì một bản Go build thuần là đủ:</p>
+<figure class="codeblock"><div class="cb-bar"><span class="dot"></span><span class="cb-lang">bash</span><button class="cb-copy" type="button">copy</button></div><div class="codehilite"><pre><span></span><code><span class="nb">cd</span><span class="w"> </span>../ollama
+go<span class="w"> </span>build<span class="w"> </span>.<span class="w">          </span><span class="c1"># produces ./ollama (the Go daemon + CLI)</span>
+./ollama<span class="w"> </span>--version
+</code></pre></div></figure>
+
+<p>Cái đó cho bạn daemon. Muốn <em>chạy inference</em> thật từ một source build thì bạn còn cần native runner nữa, mà nó
+là một CMake project — file <code>CMakeLists.txt</code> ở gốc lái nó, còn cái của chính runner ở
+<code>llama/server/CMakeLists.txt:2</code> đặt tên cho nó:</p>
+<figure class="codeblock"><div class="cb-bar"><span class="dot"></span><span class="cb-lang">CMake</span><button class="cb-copy" type="button">copy</button></div><div class="codehilite"><pre><span></span><code><span class="nb">project</span><span class="p">(</span><span class="s">ollama-llama-server</span><span class="w"> </span><span class="s">C</span><span class="w"> </span><span class="s">CXX</span><span class="p">)</span>
+</code></pre></div></figure>
+
+<p>Vậy là có hai artifact: cái Go <code>ollama</code> binary, và một-hoặc-nhiều <code>llama-server-*</code> binary (mỗi accelerator một
+cái: <code>llama-server-cuda</code>, <code>llama-server-rocm</code>, <code>llama-server-darwin</code>, …). Phía Go tìm đúng cái cần dùng lúc
+runtime — ta sẽ thấy chính xác chỗ nào ở Chapter 4.</p>
+<div class="callout tip"><span class="ic">💡</span>
+<p> <strong>Tip:</strong> bạn <strong>không</strong> cần compile toàn bộ cây native chỉ để theo cuốn sách này. Với mọi lab, cứ cài bản
+Ollama prebuilt bình thường (<code>ollama serve</code> từ package chính thức) rồi chạy lab dựa trên <em>cái đó</em>. Bản clone
+từ source là để đọc và <code>grep</code>; cái daemon đã cài là để chạy lab. Đừng trộn lẫn hai thứ.</p>
+<p>⚠️ Đừng <code>make</code>/<code>cmake</code> toàn bộ cây upstream "cho chắc." Nó kéo về nguyên một CUDA/ROCm toolchain và tốn rất
+nhiều thời gian. Cứ build Go binary (nhanh), đọc phần C, và chạy lab dựa trên bản Ollama đã cài.</p>
+</div>
+<hr />
+<h2 id="04-go-refresher-1-goroutines-va-channels-toan-bo-tu-vung-cua-scheduler">0.4 Go refresher #1 — goroutines và channels (toàn bộ từ vựng của scheduler)</h2>
+<p>Một <strong>goroutine</strong> là một lời gọi hàm có tiền tố <code>go</code>, chạy concurrently trên scheduler của Go runtime
+(green threads, được multiplex trên các OS thread). Một <strong>channel</strong> là một pipe có kiểu, có thể buffered tuỳ ý,
+mà các goroutine dùng để chuyền giá trị cho nhau một cách an toàn. Ghép lại, chúng là câu trả lời của Go cho
+"làm sao các đơn vị công việc độc lập nói chuyện với nhau mà không phải khoá lock quanh mọi thứ." Nếu năm 2021
+bạn từng ngồi hand-schedule vector work trên Hexagon rồi đồng bộ nó về ARM core, thì đây đúng là ý tưởng đó,
+chỉ có phần sổ sách được làm hộ bạn.</p>
+<p>Bạn sẽ thấy đúng cái hình producer/consumer định nghĩa đường đi của request. Trong <code>GenerateHandler</code>, server
+tạo một channel, đổ đầy nó từ một goroutine, rồi rút cạn ở chỗ khác
+(<code>server/routes.go:619</code>–<code>:624</code>):</p>
+<figure class="codeblock"><div class="cb-bar"><span class="dot"></span><span class="cb-lang">Go</span><button class="cb-copy" type="button">copy</button></div><div class="codehilite"><pre><span></span><code><span class="nx">ch</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="nb">make</span><span class="p">(</span><span class="kd">chan</span><span class="w"> </span><span class="kt">any</span><span class="p">)</span>
+<span class="k">go</span><span class="w"> </span><span class="kd">func</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">defer</span><span class="w"> </span><span class="nb">close</span><span class="p">(</span><span class="nx">ch</span><span class="p">)</span>
+<span class="w">    </span><span class="c1">// ... r.Completion(ctx, ..., func(cr llm.CompletionResponse) { ch &lt;- /* a token */ })</span>
+<span class="p">}()</span>
+</code></pre></div></figure>
+
+<p>Một goroutine sản xuất token vào <code>ch</code>; một cái khác (thằng HTTP streamer) tiêu thụ chúng. <code>defer close(ch)</code>
+báo hiệu "hết giá trị rồi." Đó là streaming idiom kinh điển của Go, và Ollama dùng nó ở khắp nơi mỗi khi một
+model phát ra một stream.</p>
+<p>Nửa còn lại là <strong><code>select</code></strong>, thứ chờ trên nhiều channel cùng lúc. Vòng lặp lõi của scheduler là một cái
+<code>select</code> to đùng (<code>server/sched.go:221</code> là <code>processPending</code>, mà vòng lặp của nó đọc <code>ctx.Done()</code>,
+<code>pendingReqCh</code>, và <code>unloadedCh</code>). Còn cái bounded-queue idiom — "enqueue nếu còn chỗ, không thì reject" — là
+một <code>select</code> có <code>default</code> (<code>server/sched.go:200</code>–<code>:204</code>):</p>
+<figure class="codeblock"><div class="cb-bar"><span class="dot"></span><span class="cb-lang">Go</span><button class="cb-copy" type="button">copy</button></div><div class="codehilite"><pre><span></span><code><span class="k">select</span><span class="w"> </span><span class="p">{</span>
+<span class="k">case</span><span class="w"> </span><span class="nx">s</span><span class="p">.</span><span class="nx">pendingReqCh</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nx">req</span><span class="p">:</span>
+<span class="k">default</span><span class="p">:</span>
+<span class="w">    </span><span class="nx">req</span><span class="p">.</span><span class="nx">errCh</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nx">ErrMaxQueue</span>
+<span class="p">}</span>
+</code></pre></div></figure>
+
+<div class="callout note"><span class="ic">🧠</span>
+<p> <strong>Mental model:</strong> goroutine là <em>worker</em>, channel là <em>băng chuyền</em>, <code>select</code> là <em>một worker đứng chờ ở nhiều
+băng chuyền cùng lúc và hành động theo cái nào chạy trước</em>. Giữ lấy bức tranh đó: Chapter 3 là một worker
+(<code>processPending</code>) canh ba băng chuyền (request mới, request đã xong, tín hiệu VRAM vừa được giải phóng).</p>
+</div>
+<hr />
+<h2 id="05-go-refresher-2-interfaces-cai-seam-ban-se-bang-qua-lien-tuc">0.5 Go refresher #2 — interfaces (cái seam bạn sẽ băng qua liên tục)</h2>
+<p>Một <strong>interface</strong> trong Go là một tập method signature. Bất kỳ type nào có mấy method đó thì thoả nó — một cách
+implicit, không cần từ khoá <code>implements</code>. Interface là cách Ollama giấu đi câu hỏi "model runtime này thực ra
+là loại gì" sau một contract duy nhất. Cái quan trọng nhất trong cả cuốn sách là <code>LlamaServer</code> (<code>llm/server.go:59</code>):</p>
+<figure class="codeblock"><div class="cb-bar"><span class="dot"></span><span class="cb-lang">Go</span><button class="cb-copy" type="button">copy</button></div><div class="codehilite"><pre><span></span><code><span class="kd">type</span><span class="w"> </span><span class="nx">LlamaServer</span><span class="w"> </span><span class="kd">interface</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="c1">// ... Load, WaitUntilRunning, Completion, Ping, Pid, ...</span>
+<span class="p">}</span>
+</code></pre></div></figure>
+
+<p>Các handler và scheduler phụ thuộc vào cái <em>interface</em> này, chứ không phải vào cái type subprocess-client cụ
+thể nằm sau nó. Đó là idiom Go kinh điển <strong>"accept an interface, return a struct"</strong>: <code>scheduleRunner</code> trả về
+runner của nó với kiểu là <code>llm.LlamaServer</code> (<code>server/routes.go:205</code>), nên caller chỉ nhìn thấy behavior, không
+bao giờ thấy mấy chi tiết subprocess lằng nhằng. Native Go engine cũng có cái seam tương tự của riêng nó,
+<code>Backend</code> (<code>ml/backend.go:16</code>) — ta sẽ gặp nó ở Chapter 5.</p>
+<div class="callout tip"><span class="ic">💡</span>
+<p> <strong>Tip:</strong> khi bạn muốn biết "ở đây thực ra có thể xảy ra chuyện gì," hãy tìm interface và đọc cái method
+set của nó. Interface <em>chính là</em> bề mặt API giữa hai subsystem. <code>LlamaServer</code> là contract giữa daemon và
+model runtime; mọi thứ còn lại chỉ là implementation.</p>
+</div>
+<hr />
+<h2 id="06-go-refresher-3-contextcontext-cancellation-luon-khap-noi">0.6 Go refresher #3 — <code>context.Context</code> (cancellation, luồn khắp nơi)</h2>
+<p>Một <code>context.Context</code> mang cancellation và deadline đi xuống dọc theo cây gọi hàm. Khi caller cancel, mọi hàm
+đang giữ context đó đều quan sát được (qua <code>&lt;-ctx.Done()</code>) và thoát ra. CLI nối SIGINT vào một context cancel
+(<code>cmd/cmd.go</code> quanh đường generate) để Ctrl-C dừng một lần generation cho sạch sẽ; server thì luồn
+<code>c.Request.Context()</code> chạy suốt xuống tới scheduler và lời gọi <code>Completion</code> của runner. Mỗi khi bạn thấy một
+hàm có tham số đầu tiên là <code>ctx context.Context</code>, hãy đọc nó là "công việc này có thể bị cancel."</p>
+<p>Scheduler thậm chí còn dùng cái context-done của một request như một <em>event</em>: khi một request kết thúc (context
+của nó done), một watcher goroutine đẩy request đó lên <code>finishedReqCh</code> để scheduler giảm refcount của runner.
+Ở đây cancellation không chỉ là dọn dẹp — nó là một tín hiệu scheduling.</p>
+<hr />
+<h2 id="07-lab-0-green-build-va-mot-lan-trace-au-tien">0.7 Lab 0 — green build và một lần trace đầu tiên</h2>
+<p>Build Go binary từ bản clone và xác nhận version, rồi tự chứng minh cho mình rằng <code>ollama run</code> <em>chỉ là một HTTP
+client</em> bằng cách xem nó nói chuyện với daemon.</p>
+<figure class="codeblock"><div class="cb-bar"><span class="dot"></span><span class="cb-lang">bash</span><button class="cb-copy" type="button">copy</button></div><div class="codehilite"><pre><span></span><code><span class="c1"># 1. build the Go daemon from source</span>
+<span class="nb">cd</span><span class="w"> </span>../ollama
+go<span class="w"> </span>build<span class="w"> </span>.
+./ollama<span class="w"> </span>--version
+
+<span class="c1"># 2. in a second terminal, run the installed daemon (or ./ollama serve)</span>
+ollama<span class="w"> </span>serve
+
+<span class="c1"># 3. watch the API while you &quot;run&quot; a model</span>
+<span class="c1">#    (this is the whole point: `ollama run` POSTs to the daemon)</span>
+curl<span class="w"> </span>-s<span class="w"> </span>http://localhost:11434/api/version
+ollama<span class="w"> </span>run<span class="w"> </span>llama3.2<span class="w"> </span><span class="s2">&quot;say hi in 3 words&quot;</span>
+</code></pre></div></figure>
+
+<div class="callout lab"><span class="ic">🧪</span>
+<p> <strong>Record in <code>labs/lab0-build.md</code>:</strong> kết quả <code>go build</code> và output của <code>./ollama --version</code>; cái
+<code>/api/version</code> JSON; và một câu về điều bạn quan sát được. <strong>Expected:</strong> bản source build cho ra một
+<code>ollama</code> binary chạy được mà <code>--version</code> khớp với tag bạn đã pin, và <code>ollama run</code> sinh ra token bằng cách
+POST tới <code>localhost:11434</code> — tức là CLI là một client của daemon, chứ không phải thứ chạy model. Bạn vừa
+xác nhận được cái client/server split trước khi đọc một dòng nào của scheduler.</p>
+</div>
+<hr />
+<h2 id="08-checkpoint">0.8 Checkpoint</h2>
+<ol>
+<li><code>main.go</code> thực ra làm gì, gói trong một câu? Library nào biến argv thành các subcommand?</li>
+<li>Kể tên hai build artifact mà một full source build sinh ra. Cái nào chạy phần toán của model?</li>
+<li>Viết ra streaming idiom kinh điển của Go (channel + goroutine + <code>defer close</code>). Ollama dùng nó ở chỗ nào
+   trong <code>routes.go</code>?</li>
+<li>Idiom <code>select { case …: default: … }</code> dùng để làm gì, và scheduler dùng nó để ép buộc điều gì?</li>
+<li>Trong Go, một type "satisfy" interface <code>LlamaServer</code> nghĩa là sao — và vì sao daemon phụ thuộc vào
+   interface thay vì cái type cụ thể?</li>
+<li>Việc luồn một <code>context.Context</code> mua cho bạn cái gì, và scheduler tái sử dụng cancellation làm tín hiệu
+   scheduling như thế nào?</li>
+</ol>
+<div class="callout note">
+<p>Nếu câu #2 còn mờ, đọc lại §0.2–§0.3 — cái split Go-binary-vs-native-runner là xương sống của Chapter 4–5.
+Nếu câu #3 hoặc #4 còn mờ, đọc lại §0.4; scheduler ở Chapter 3 là đúng hai idiom đó, không gì hơn.</p>
+</div>
+<hr />
+<h2 class="connect" id="connect-to-your-past-qcs605-hexagon-dsp">🔌 Connect to your past (QCS605 / Hexagon DSP)</h2>
+<p>Trên con QCS605 bạn đã sống với đúng cái split mà chương này dựng lên. ARM core chạy control logic của bạn;
+Hexagon DSP chạy mấy tensor kernel thật sự; và hai bên nói chuyện qua một ranh giới được quản lý cẩn thận, với
+lifecycle riêng và mấy cú handshake "đã sẵn sàng chưa" của riêng nó. Kiến trúc của Ollama chính là cái pattern
+đó được dựng lại trong Go: cái <code>ollama</code> daemon là ARM control plane của bạn, còn <code>llama-server</code> là DSP của bạn
+— một execution unit tách rời, với process boundary riêng, mà control plane spin up, chờ, đút việc vào, rồi
+tear down. Các Go idiom ở §0.4–§0.6 là bộ đồ nghề để quản lý đúng loại ranh giới đó: goroutines và channels là
+cách bạn giữ cho control plane còn responsive trong khi accelerator đang cày; <code>context</code> là đường cancellation
+của bạn khi host đổi ý; interfaces là cách bạn không để "accelerator nào" rò rỉ vào control logic. Bạn từng
+viết tất cả những cái đó bằng tay trong C, với mailbox và DMA và polling. Phần còn lại của cuốn sách là xem một
+người làm đúng công việc đó với một runtime đưa cho bạn mấy cái mailbox miễn phí.</p>
+<p><strong>Next:</strong> <a href="01-mental-model-and-repo-map.html">Chapter 1 — Mental Model &amp; Repo Map →</a></p>
+    <nav class="pager"><a class="prev" href="index.html"><span class="lbl">← Trước</span><span class="ttl">Handbook</span></a><a class="next" href="01-mental-model-and-repo-map.html"><span class="lbl">Tiếp →</span><span class="ttl">Mental Model &amp; Repo Map</span></a></nav>
+  </article></main>
+  <aside class="toc"><nav><h4>Trong trang này</h4>
+<a class="lvl-2" href="#01-vi-sao-quan-trong">0.1 Vì sao quan trọng</a>
+<a class="lvl-2" href="#02-module-va-toolchain">0.2 Module và toolchain</a>
+<a class="lvl-2" href="#03-build-no-go-binary-truoc-native-runner-e-sau">0.3 Build nó — Go binary trước, native runner để sau</a>
+<a class="lvl-2" href="#04-go-refresher-1-goroutines-va-channels-toan-bo-tu-vung-cua-scheduler">0.4 Go refresher #1 — goroutines và channels (toàn bộ từ vựng của scheduler)</a>
+<a class="lvl-2" href="#05-go-refresher-2-interfaces-cai-seam-ban-se-bang-qua-lien-tuc">0.5 Go refresher #2 — interfaces (cái seam bạn sẽ băng qua liên tục)</a>
+<a class="lvl-2" href="#06-go-refresher-3-contextcontext-cancellation-luon-khap-noi">0.6 Go refresher #3 — context.Context (cancellation, luồn khắp nơi)</a>
+<a class="lvl-2" href="#07-lab-0-green-build-va-mot-lan-trace-au-tien">0.7 Lab 0 — green build và một lần trace đầu tiên</a>
+<a class="lvl-2" href="#08-checkpoint">0.8 Checkpoint</a>
+<a class="lvl-2" href="#connect-to-your-past-qcs605-hexagon-dsp">🔌 Connect to your past (QCS605 / Hexagon DSP)</a>
+</nav></aside>
+</div>
+<footer class="site-foot">
+  <a class="foot-brand" href="https://rumitx.com" target="_blank" rel="noopener"><span class="foot-x">X</span> RumitX</a>
+  Ollama Internals Handbook · neo vào <a href="https://github.com/ollama/ollama/tree/v0.30.8" target="_blank" rel="noopener">ollama/ollama</a>
+  @ <code>v0.30.8</code><br>
+  Một ấn phẩm của <a href="https://rumitx.com" target="_blank" rel="noopener">RumitX</a> · Edge AI, human-centric design
+</footer>
+<script src="../assets/app.js"></script>
+</body>
+</html>

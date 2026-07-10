@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Glossary &amp; Source Index · Ollama Internals Handbook · RumitX</title>
+<meta name="description" content="Cuốn sách đọc thẳng từ source về internals của Ollama — scheduler và vòng đời runner, Modelfile, manifest và GGUF, hai inference backend (llama.cpp qua cgo và native Go engine), KV cache, và offload GPU/accelerator.">
+<link rel="icon" type="image/svg+xml" href="../assets/brand/logo_x.svg">
+<meta name="author" content="RumitX">
+<meta name="theme-color" content="#0B1E2D">
+<link rel="alternate" hreflang="en" href="../glossary.html">
+<link rel="alternate" hreflang="vi" href="glossary.html">
+<link rel="alternate" hreflang="x-default" href="../glossary.html">
+<link rel="stylesheet" href="../assets/styles.css">
+<link rel="stylesheet" href="../assets/code.css">
+<style>
+.lang-switch{display:inline-flex;align-items:center;gap:.1rem;padding:.15rem;
+  border:1px solid var(--border);border-radius:999px;background:var(--surface);
+  font-family:var(--font-mono);font-size:.7rem;line-height:1;letter-spacing:.04em}
+.lang-switch span,.lang-switch a{padding:.3rem .5rem;border-radius:999px;text-decoration:none}
+.lang-switch span{background:var(--rx-navy,#0B1E2D);color:#fff;font-weight:700}
+.lang-switch a{color:var(--text-faint)}
+.lang-switch a:hover{color:var(--accent);text-decoration:none}
+@media print{.lang-switch{display:none}}
+</style>
+</head>
+<body>
+<div class="progress" id="progress"></div>
+<header class="header">
+  <button class="icon-btn" id="menu-btn" aria-label="Open navigation"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
+  <a class="brand" href="index.html"><span class="mark"><span>X</span></span> Ollama Internals Handbook</a>
+  <span class="spacer"></span>
+  <span class="meta-pill">pinned&nbsp;v0.30.8</span>
+  <div class="lang-switch"><a href="../glossary.html" hreflang="en">EN</a><span aria-current="true">VI</span></div>
+  <button class="icon-btn" id="theme-btn" aria-label="Toggle theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button>
+</header>
+<div class="backdrop"></div>
+<div class="shell">
+  <aside class="rail"><nav>
+<a class="brand-mini" href="index.html"><img src="../assets/brand/logo_x.svg" alt="" width="22" height="22"><span class="bm-name">RumitX</span><span class="bm-pub">Ollama Internals Handbook</span></a>
+<h4>Chương</h4>
+<a class="" href="00-environment-and-go-refresher.html"><span class="num">00</span><span>Environment &amp; a Go Refresher</span></a>
+<a class="" href="01-mental-model-and-repo-map.html"><span class="num">01</span><span>Mental Model &amp; Repo Map</span></a>
+<a class="" href="02-models-modelfiles-and-gguf.html"><span class="num">02</span><span>Models: Modelfiles, Manifests, Blobs &amp; GGUF</span></a>
+<a class="" href="03-the-scheduler-and-runner-lifecycle.html"><span class="num">03</span><span>The Scheduler &amp; the Runner Lifecycle</span><span class="flag">★</span></a>
+<a class="" href="04-the-runner-and-completion-loop.html"><span class="num">04</span><span>The Runner &amp; the Streaming Completion Loop</span></a>
+<a class="" href="05-two-backends-llamacpp-and-the-go-engine.html"><span class="num">05</span><span>Two Backends: llama.cpp cgo &amp; the Native Go Engine</span></a>
+<a class="" href="06-kv-cache-and-memory.html"><span class="num">06</span><span>KV Cache &amp; Memory Management</span></a>
+<a class="" href="07-hardware-discovery-and-gpu-offload.html"><span class="num">07</span><span>Hardware Discovery &amp; GPU/Accelerator Offload</span></a>
+<a class="" href="08-capstone-api-and-staying-current.html"><span class="num">08</span><span>Capstone: The API Surface &amp; Staying Current</span></a>
+<h4>Tham khảo</h4>
+<a class="active" href="glossary.html"><span class="num">§</span><span>Glossary &amp; Index</span></a>
+<a href="https://github.com/rumitvn/ollama-book" target="_blank" rel="noopener"><span class="num">↗</span><span>GitHub repo</span></a>
+</nav></aside>
+  <main class="content"><article class="article">
+    <div class="crumbs"><a href="index.html">Handbook</a> / Tham khảo</div>
+    <h1 id="glossary-source-index">Glossary &amp; Source Index</h1>
+<div class="callout note">
+<p>Các thuật ngữ gom theo nhóm, rồi tới một chỉ mục <strong>Key files</strong> map những symbol quan trọng nhất về
+<code>file:line</code> trong bản clone đã pin. Neo trong <code>ollama/ollama</code> ở <strong><code>v0.30.8</code></strong> (<code>12e0437</code>). Kiểm chứng bất
+kỳ citation nào bằng <code>sed -n "&lt;n&gt;p" &lt;file&gt;</code> từ bên trong <code>../ollama</code>.</p>
+</div>
+<hr />
+<h2 id="kien-truc-mo-hinh-process">Kiến trúc &amp; mô hình process</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Term</th>
+<th>Ý nghĩa</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Daemon</strong></td>
+<td>Process <code>ollama serve</code> chạy dài hạn: gin HTTP server + scheduler. Là layer 3–5 của mô hình §1.2.</td>
+</tr>
+<tr>
+<td><strong>CLI / client</strong></td>
+<td><code>ollama run</code>, <code>ollama pull</code>,… — một HTTP client của daemon (thường cùng binary, khác process).</td>
+</tr>
+<tr>
+<td><strong>Runner</strong></td>
+<td>Subprocess C/C++ <code>llama-server</code> — cái thực sự chạy inference. Do daemon spawn ra, điều khiển qua HTTP/SSE. Layer 6.</td>
+</tr>
+<tr>
+<td><strong>Scheduler</strong></td>
+<td><code>server/sched.go</code> — quyết định model nào load lên device nào, evict để lấy chỗ, và unload runner đang idle. Chính là flagship.</td>
+</tr>
+<tr>
+<td><strong>Process boundary</strong></td>
+<td>Ranh giới nơi một process kết thúc và process khác bắt đầu. Ollama có hai: CLI↔daemon (HTTP :11434) và daemon↔runner (HTTP, port riêng).</td>
+</tr>
+<tr>
+<td><strong><code>llama-server</code></strong></td>
+<td>Bản llama.cpp được vendor vào, build thành binary C/C++ độc lập (<code>ollama-llama-server</code>), pin qua <code>LLAMA_CPP_VERSION</code> (<code>b9509</code>).</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="model-artifact">Model artifact</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Term</th>
+<th>Ý nghĩa</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Modelfile</strong></td>
+<td>Công thức (<code>FROM</code>, <code>PARAMETER</code>, <code>TEMPLATE</code>, <code>SYSTEM</code>,…) được parse thành <code>[]Command</code>.</td>
+</tr>
+<tr>
+<td><strong>Manifest</strong></td>
+<td>Một document JSON kiểu OCI/Docker v2 liệt kê một config blob + các layer blob theo digest. Mỗi model:tag một cái.</td>
+</tr>
+<tr>
+<td><strong>Blob</strong></td>
+<td>Một file content-addressed nằm dưới <code>blobs/sha256-…</code>, đặt tên theo hash của chính nội dung nó (nên nội dung giống nhau chỉ lưu một lần).</td>
+</tr>
+<tr>
+<td><strong>Layer</strong></td>
+<td>Một tham chiếu có kiểu trỏ tới đúng một blob (<code>…image.model</code>, <code>…image.template</code>, <code>…image.system</code>,…).</td>
+</tr>
+<tr>
+<td><strong>GGUF</strong></td>
+<td>Container chứa weights: magic + KV metadata + bảng tensor + dữ liệu tensor. Được đọc bởi package Go thuần <code>fs/ggml</code>.</td>
+</tr>
+<tr>
+<td><strong>KV (metadata)</strong></td>
+<td>GGUF key/value metadata (<code>block_count</code>, <code>embedding_length</code>, <code>attention.head_count_kv</code>,…) — đọc để biết kích thước model mà không cần load nó.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="scheduling-memory">Scheduling &amp; memory</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Term</th>
+<th>Ý nghĩa</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong><code>runnerRef</code></strong></td>
+<td>Một runner đang resident + phần bookkeeping của nó (refcount, GPU, timer keep-alive, footprint).</td>
+</tr>
+<tr>
+<td><strong>refCount</strong></td>
+<td>Số request đang in-flight tới một runner; còn &gt; 0 thì không unload được. Parallelism trong một model chính là một refcount.</td>
+</tr>
+<tr>
+<td><strong>The 80% rule</strong></td>
+<td>Một model chỉ được đặt lên GPU nếu <code>predictedVRAM ≤ available × 80/100</code> — chừa 20% headroom cho buffer/fragmentation.</td>
+</tr>
+<tr>
+<td><strong><code>keep_alive</code></strong></td>
+<td>Runner idle nằm lại bao lâu trước khi một timer evict nó. Đặt theo từng request hoặc <code>OLLAMA_KEEP_ALIVE</code>.</td>
+</tr>
+<tr>
+<td><strong>Eviction</strong></td>
+<td>Unload một runner đang resident để giải phóng VRAM cho cái khác. Chọn nạn nhân, unload, rồi <em>đợi VRAM hồi lại</em>.</td>
+</tr>
+<tr>
+<td><strong>VRAM recovery wait</strong></td>
+<td>Poll device cho tới khi bộ nhớ vừa giải phóng thực sự được thu hồi rồi mới tái dùng (<code>waitForVRAMRecovery</code>).</td>
+</tr>
+<tr>
+<td><strong>OOM reduction</strong></td>
+<td>Khi load bị out-of-memory, tự thu nhỏ <code>num_ctx</code>/<code>num_batch</code> rồi thử lại (<code>reduceAutoNumCtxForLoadOOM</code>).</td>
+</tr>
+<tr>
+<td><strong><code>requireFull</code></strong></td>
+<td>Model có bắt buộc phải nằm trọn trong VRAM hay không. Model đầu tiên được phép spill (false); các model thêm vào phải fit (true) hoặc phải evict.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="inference-runtime">Inference &amp; runtime</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Term</th>
+<th>Ý nghĩa</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong><code>LlamaServer</code></strong></td>
+<td>Interface (<code>llm/server.go:59</code>) giữa daemon và một runner. <code>Completion</code> là ranh giới sinh token.</td>
+</tr>
+<tr>
+<td><strong>SSE</strong></td>
+<td>Server-sent events — luồng <code>data: {…}</code> từng dòng mà runner phát ra và daemon tiêu thụ theo từng token.</td>
+</tr>
+<tr>
+<td><strong>KV cache</strong></td>
+<td>Kho lưu key/value của các token quá khứ theo từng layer, khiến việc generate thành tuyến tính thay vì bậc hai. Size = <code>2 × layers × kv_heads × head_dim × ctx × 2</code>.</td>
+</tr>
+<tr>
+<td><strong>Causal cache</strong></td>
+<td>KV cache mặc định (<code>kvcache/causal.go</code>); giữ toàn bộ token, mask các vị trí tương lai.</td>
+</tr>
+<tr>
+<td><strong>Sliding-window (SWA)</strong></td>
+<td>Một KV cache chỉ giữ <em>window</em> token gần nhất — bộ nhớ phẳng dù context có dài ra.</td>
+</tr>
+<tr>
+<td><strong>Recurrent cache</strong></td>
+<td>State conv + recurrent kích thước cố định cho model Mamba/RWKV — bộ nhớ hằng số bất kể context.</td>
+</tr>
+<tr>
+<td><strong>Native Go engine</strong></td>
+<td><code>ml/</code> + <code>model/</code> — một engine inference chạy in-process, đã build đầy đủ nhưng <strong>ngủ đông</strong> ở tag này (<code>NewBackend</code> trả về "unsupported backend").</td>
+</tr>
+<tr>
+<td><strong><code>Backend</code> / <code>Tensor</code></strong></td>
+<td>Các interface của native engine (<code>ml/backend.go</code>): bản in-process tương ứng với ranh giới <code>LlamaServer</code>.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="phan-cung">Phần cứng</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Term</th>
+<th>Ý nghĩa</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Library</strong></td>
+<td>Backend GPU mà một device dùng: CUDA, ROCm, Metal, hay Vulkan.</td>
+</tr>
+<tr>
+<td><strong>Integrated GPU (iGPU)</strong></td>
+<td>Một GPU dùng chung system RAM. Được tính budget theo <code>min(systemFree, sharedGPUFree)</code>; mặc định bị lọc bỏ trừ khi có trong allow-list.</td>
+</tr>
+<tr>
+<td><strong>Jetson / Tegra (L4T)</strong></td>
+<td>Board nhúng của NVIDIA; Ollama phát hiện chúng (<code>JETSON_JETPACK</code>, <code>/etc/nv_tegra_release</code>) rồi chọn runner <code>cuda_jetpack*</code>.</td>
+</tr>
+<tr>
+<td><strong><code>MinimumMemory</code></strong></td>
+<td>Mức sàn dành riêng cho mỗi device (512 MiB với Metal, 457 MiB với phần còn lại) không bao giờ được tính là available.</td>
+</tr>
+<tr>
+<td><strong>Offload</strong></td>
+<td>Đặt các layer của model lên GPU. Ở tag này: Go chọn device + độ fit; <code>llama-server</code> tự dò số layer.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="api-surface">API surface</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Term</th>
+<th>Ý nghĩa</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong><code>Options</code> vs <code>Runner</code></strong></td>
+<td><code>Options</code> = các knob lúc predict (temperature, top_p) forward theo từng request; <code>Runner</code> = các knob lúc load (num_ctx, num_gpu) nướng sẵn lúc load (đổi chúng là buộc reload).</td>
+</tr>
+<tr>
+<td><strong>OpenAI compat</strong></td>
+<td>Các route <code>/v1/*</code> — handler native với một <strong>middleware</strong> dịch đứng phía trước. Không có server riêng.</td>
+</tr>
+<tr>
+<td><strong>Template</strong></td>
+<td>Một Go <code>text/template</code> (lấy từ chat template trong GGUF) render messages + tools + system thành prompt string của model.</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<h2 id="key-files-chi-muc-source">Key files — chỉ mục source</h2>
+<p>Những symbol đáng biết, theo file và line. Tất cả đã verify ở <code>v0.30.8</code>.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Symbol</th>
+<th>file:line</th>
+<th>Vai trò</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>main</code></td>
+<td><code>main.go:11</code></td>
+<td>Entry point của process; dựng + chạy cây command cobra</td>
+</tr>
+<tr>
+<td><code>RunHandler</code></td>
+<td><code>cmd/cmd.go:712</code></td>
+<td><code>ollama run</code> — dựng options, rẽ nhánh sang generate</td>
+</tr>
+<tr>
+<td><code>Client.stream</code></td>
+<td><code>api/client.go:170</code></td>
+<td>POST + quét response NDJSON từng dòng</td>
+</tr>
+<tr>
+<td><code>GenerateRequest</code> / <code>ChatRequest</code></td>
+<td><code>api/types.go:62</code> / <code>:147</code></td>
+<td>Hình dạng request ở tầng trên cùng</td>
+</tr>
+<tr>
+<td><code>Options</code> / <code>Runner</code></td>
+<td><code>api/types.go:582</code> / <code>:602</code></td>
+<td>Knob lúc predict vs lúc load</td>
+</tr>
+<tr>
+<td><code>GenerateRoutes</code></td>
+<td><code>server/routes.go:1794</code></td>
+<td>Bảng route đầy đủ (<code>/api/*</code> + <code>/v1/*</code>)</td>
+</tr>
+<tr>
+<td><code>GenerateHandler</code></td>
+<td><code>server/routes.go:256</code></td>
+<td>Handler <code>/api/generate</code></td>
+</tr>
+<tr>
+<td><code>ChatHandler</code></td>
+<td><code>server/routes.go:2422</code></td>
+<td><code>/api/chat</code> (đồng thời phục vụ <code>/v1/chat/completions</code>)</td>
+</tr>
+<tr>
+<td><code>scheduleRunner</code></td>
+<td><code>server/routes.go:205</code></td>
+<td>Load model + xin scheduler một runner</td>
+</tr>
+<tr>
+<td><strong><code>Scheduler</code></strong></td>
+<td><strong><code>server/sched.go:61</code></strong></td>
+<td>Lõi scheduler (channel + map loaded)</td>
+</tr>
+<tr>
+<td><strong><code>Scheduler.load</code></strong></td>
+<td><strong><code>server/sched.go:492</code></strong></td>
+<td>Ước lượng VRAM, đặt chỗ, evict — quyết định offload</td>
+</tr>
+<tr>
+<td><code>getRunner</code></td>
+<td><code>server/sched.go:165</code></td>
+<td>Dựng request, fast-path tái dùng hoặc enqueue</td>
+</tr>
+<tr>
+<td><code>processPending</code> / <code>processCompleted</code></td>
+<td><code>server/sched.go:221</code> / <code>:363</code></td>
+<td>Hai goroutine chính điều khiển mọi thứ</td>
+</tr>
+<tr>
+<td><code>useLoadedRunner</code></td>
+<td><code>server/sched.go:471</code></td>
+<td>RefCount++ và tái dùng một runner sẵn có</td>
+</tr>
+<tr>
+<td><code>bestSingleGPUFit</code></td>
+<td><code>server/sched.go:1061</code></td>
+<td>Fit trên một GPU (the 80% rule, <code>:1065</code>)</td>
+</tr>
+<tr>
+<td><code>explicitPartialGPUOffload</code></td>
+<td><code>server/sched.go:786</code></td>
+<td>Phát hiện partial offload do user ép</td>
+</tr>
+<tr>
+<td><code>reduceAutoNumCtxForLoadOOM</code></td>
+<td><code>server/sched.go:758</code></td>
+<td>Thu nhỏ context khi load bị OOM</td>
+</tr>
+<tr>
+<td><code>waitForVRAMRecovery</code></td>
+<td><code>server/sched.go:1449</code></td>
+<td>Poll tới khi VRAM giải phóng thực sự available</td>
+</tr>
+<tr>
+<td><code>runnerRef</code></td>
+<td><code>server/sched.go:1339</code></td>
+<td>Một runner đang resident + phần bookkeeping</td>
+</tr>
+<tr>
+<td><code>LlamaServer</code></td>
+<td><code>llm/server.go:59</code></td>
+<td>Interface daemon↔runner</td>
+</tr>
+<tr>
+<td><code>NewLlamaServer</code></td>
+<td><code>llm/server.go:108</code></td>
+<td>Factory cho runner kiểu subprocess-client</td>
+</tr>
+<tr>
+<td><code>startLlamaServer</code></td>
+<td><code>llm/llama_server.go:315</code></td>
+<td>Tìm binary, chọn port, <code>exec.Command</code></td>
+</tr>
+<tr>
+<td><code>FindLlamaServer</code></td>
+<td><code>llm/llama_server.go:306</code></td>
+<td>Định vị binary <code>llama-server-*</code> theo từng accelerator</td>
+</tr>
+<tr>
+<td><code>llamaServerRunner.Completion</code></td>
+<td><code>llm/llama_server.go:1364</code></td>
+<td>POST <code>/completion</code>, stream SSE → callback</td>
+</tr>
+<tr>
+<td><code>PredictServerVRAM</code></td>
+<td><code>llm/llama_server.go:2474</code></td>
+<td>Ước lượng VRAM trước khi spawn (weights + KV)</td>
+</tr>
+<tr>
+<td><code>offloadedLayersRegex</code></td>
+<td><code>llm/llama_server.go:2535</code></td>
+<td>Parse dòng thực tế <code>offloaded N/M layers to GPU</code></td>
+</tr>
+<tr>
+<td><code>Backend</code> / <code>Context</code> / <code>Tensor</code></td>
+<td><code>ml/backend.go:16</code> / <code>:94</code> / <code>:130</code></td>
+<td>Các interface của native Go engine</td>
+</tr>
+<tr>
+<td><code>NewBackend</code></td>
+<td><code>ml/backend.go:86</code></td>
+<td>Trả về "unsupported backend" — engine ngủ đông</td>
+</tr>
+<tr>
+<td><code>model.New</code> / <code>populateFields</code></td>
+<td><code>model/model.go:118</code> / <code>:180</code></td>
+<td>Bind tensor bằng reflection</td>
+</tr>
+<tr>
+<td><code>laguna.Model.Forward</code></td>
+<td><code>model/models/laguna/model.go:412</code></td>
+<td>Một forward pass cụ thể viết bằng Go</td>
+</tr>
+<tr>
+<td><code>Cache</code> (interface)</td>
+<td><code>kvcache/cache.go:15</code></td>
+<td>Hợp đồng của KV-cache</td>
+</tr>
+<tr>
+<td><code>Causal</code> / <code>Causal.Init</code></td>
+<td><code>kvcache/causal.go:20</code> / <code>:130</code></td>
+<td>KV cache mặc định + sizing</td>
+</tr>
+<tr>
+<td><code>Causal.buildMask</code></td>
+<td><code>kvcache/causal.go:362</code></td>
+<td>Luật mask Causal / SWA / chunk</td>
+</tr>
+<tr>
+<td><code>GPUDevices</code></td>
+<td><code>discover/runner.go:36</code></td>
+<td>Liệt kê accelerator (qua runner probe)</td>
+</tr>
+<tr>
+<td><code>DeviceInfo</code></td>
+<td><code>ml/device.go:277</code></td>
+<td>VRAM + cờ integrated + gfx theo từng device</td>
+</tr>
+<tr>
+<td><code>MinimumMemory</code></td>
+<td><code>ml/device.go:359</code></td>
+<td>Mức sàn dành riêng (512/457 MiB)</td>
+</tr>
+<tr>
+<td><code>cudaJetpack</code></td>
+<td><code>discover/gpu.go:40</code></td>
+<td>Jetson/L4T → biến thể runner jetpack</td>
+</tr>
+<tr>
+<td><code>filterIntegratedGPUs</code></td>
+<td><code>discover/runner.go:373</code></td>
+<td>Bỏ iGPU trừ khi có trong allow-list</td>
+</tr>
+<tr>
+<td><code>GGML.Decode</code></td>
+<td><code>fs/ggml/ggml.go:573</code></td>
+<td>Decode GGUF kiểu eager</td>
+</tr>
+<tr>
+<td><code>KV.BlockCount</code> / <code>HeadCountKV</code></td>
+<td><code>fs/ggml/ggml.go:56</code> / <code>:93</code></td>
+<td>Accessor cho GGUF metadata</td>
+</tr>
+<tr>
+<td><code>Manifest</code> / <code>NewLayer</code></td>
+<td><code>manifest/manifest.go:16</code> / <code>manifest/layer.go:26</code></td>
+<td>Envelope của manifest + writer blob content-addressed</td>
+</tr>
+<tr>
+<td><code>GetModel</code></td>
+<td><code>server/images.go:622</code></td>
+<td>Dựng một <code>Model</code> từ manifest + blobs</td>
+</tr>
+<tr>
+<td><code>createModel</code></td>
+<td><code>server/create.go:691</code></td>
+<td>Ráp các layer + ghi một manifest</td>
+</tr>
+<tr>
+<td><code>chatPrompt</code></td>
+<td><code>server/prompt.go:23</code></td>
+<td>Messages → prompt (truncate + render)</td>
+</tr>
+<tr>
+<td><code>Template.Execute</code></td>
+<td><code>template/template.go:257</code></td>
+<td>Render messages/tools/system thành prompt</td>
+</tr>
+<tr>
+<td><code>ChatMiddleware</code></td>
+<td><code>middleware/openai.go:408</code></td>
+<td>Adapter OpenAI <code>/v1/chat/completions</code></td>
+</tr>
+<tr>
+<td><code>FromChatRequest</code> / <code>ToChatCompletion</code></td>
+<td><code>openai/openai.go:482</code> / <code>:262</code></td>
+<td>Bộ chuyển đổi OpenAI ⇄ Ollama</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<p><em>A RumitX publication · <a href="https://rumitx.com">rumitx.com</a> · grounded in <code>ollama/ollama</code> @ <code>v0.30.8</code></em></p>
+    <nav class="pager"><a class="prev" href="08-capstone-api-and-staying-current.html"><span class="lbl">← Trước</span><span class="ttl">Capstone: The API Surface &amp; Staying Current</span></a><span class="placeholder"></span></nav>
+  </article></main>
+  <aside class="toc"><nav><h4>Trong trang này</h4>
+<a class="lvl-2" href="#kien-truc-mo-hinh-process">Kiến trúc &amp; mô hình process</a>
+<a class="lvl-2" href="#model-artifact">Model artifact</a>
+<a class="lvl-2" href="#scheduling-memory">Scheduling &amp; memory</a>
+<a class="lvl-2" href="#inference-runtime">Inference &amp; runtime</a>
+<a class="lvl-2" href="#phan-cung">Phần cứng</a>
+<a class="lvl-2" href="#api-surface">API surface</a>
+<a class="lvl-2" href="#key-files-chi-muc-source">Key files — chỉ mục source</a>
+</nav></aside>
+</div>
+<footer class="site-foot">
+  <a class="foot-brand" href="https://rumitx.com" target="_blank" rel="noopener"><span class="foot-x">X</span> RumitX</a>
+  Ollama Internals Handbook · neo vào <a href="https://github.com/ollama/ollama/tree/v0.30.8" target="_blank" rel="noopener">ollama/ollama</a>
+  @ <code>v0.30.8</code><br>
+  Một ấn phẩm của <a href="https://rumitx.com" target="_blank" rel="noopener">RumitX</a> · Edge AI, human-centric design
+</footer>
+<script src="../assets/app.js"></script>
+</body>
+</html>
